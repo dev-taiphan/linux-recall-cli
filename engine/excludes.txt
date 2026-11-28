@@ -1,0 +1,10 @@
+/var/lib/docker/overlay2
+/var/lib/docker/image
+/var/lib/docker/containers
+/var/lib/docker/buildkit
+/var/lib/docker/tmp
+/var/cache
+/var/tmp
+*.sock
+**/node_modules
+**/.cache

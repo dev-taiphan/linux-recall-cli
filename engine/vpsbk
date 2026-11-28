@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# vpsbk: see at a glance whether the backups are healthy.
+#   vpsbk                 same as: vpsbk status
+#   vpsbk status [--json] health verdict + key facts (exit 0 HEALTHY, 1 WARN, 2 FAIL: usable from monitoring)
+#   vpsbk snapshots [N]   the last N snapshots (default 10)
+#   vpsbk coverage        which state is NOT being backed up
+#   vpsbk log [N]         last N lines of the backup service log
+#   vpsbk run             take a backup now
+#   vpsbk update [--dry-run] [--ref TAG]   fetch and install the latest engine (re-runs bootstrap.sh)
+#   vpsbk help
+# Reads /etc/vps-backup/backup.env (needs root). Colors only on a terminal; NO_COLOR disables, FORCE_COLOR=1 forces.
+set -uo pipefail
+ENGINE_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+source "$ENGINE_DIR/lib/common.sh"
+
+STATE_DIR="${STATE_DIR:-/var/lib/vps-backup}"
+WORK_BASE="${WORK_BASE:-/var/backups}"
+MAX_AGE_H="${MAX_AGE_H:-7}"
+HOST="$(hostname)"
+
+fmt_age() { # seconds -> 2h 14m
+  local s="$1"
+  if   [ "$s" -lt 60 ];    then echo "${s}s"
+  elif [ "$s" -lt 3600 ];  then echo "$((s/60))m"
+  elif [ "$s" -lt 86400 ]; then echo "$((s/3600))h $((s%3600/60))m"
+  else echo "$((s/86400))d $((s%86400/3600))h"; fi
+}
+human_bytes() { numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
+usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+need_config() { load_config || { echo "cannot read the backup config (run with sudo?)" >&2; exit 2; }; }
+snap_file() { timeout 90 restic dump latest --tag 6h --host "$HOST" "$WORK_BASE/vps-backup-work/$1" 2>/dev/null; }
+
+cmd_status() {
+  local json=0; [ "${1:-}" = "--json" ] && json=1
+  need_config
+  local now; now="$(date +%s)"
+  local fails=() warns=()
+
+  local snaps count=0 newest_t="" newest_id="" age=-1 repo_ok=1
+  if snaps="$(timeout 90 restic snapshots --tag 6h --host "$HOST" --json 2>/dev/null)" && jq -e . >/dev/null 2>&1 <<<"$snaps"; then
+    count="$(jq 'length' <<<"$snaps")"
+    if [ "$count" -gt 0 ]; then
+      newest_t="$(jq -r 'max_by(.time) | .time' <<<"$snaps")"; newest_id="$(jq -r 'max_by(.time) | .short_id' <<<"$snaps")"
+      age=$(( now - $(date -d "$newest_t" +%s) ))
+    fi
+  else repo_ok=0; fi
+
+  if [ "$repo_ok" = 0 ]; then fails+=("cannot read the backup repository (network, credentials or password?)")
+  elif [ "$count" -eq 0 ]; then fails+=("no backup snapshots found for this host")
+  elif [ "$age" -gt $((MAX_AGE_H * 3600)) ]; then fails+=("last backup was $(fmt_age "$age") ago (limit ${MAX_AGE_H}h)"); fi
+
+  local manifest="" cov="" db_ok=0 db_failed=0 failed_list="" unc=0 covd=0 unc_list="" bytes=0
+  if [ "$count" -gt 0 ]; then
+    manifest="$(snap_file manifest.json)"; cov="$(snap_file coverage.txt)"
+    if jq -e . >/dev/null 2>&1 <<<"$manifest"; then
+      db_ok="$(jq '[.databases[]? | select(.status=="OK")] | length' <<<"$manifest")"
+      db_failed="$(jq '[.databases[]? | select(.status!="OK")] | length' <<<"$manifest")"
+      failed_list="$(jq -r '.databases | to_entries[] | select(.value.status!="OK") | .key' <<<"$manifest" | paste -sd, -)"
+      bytes="$(jq '[.dirs[]?.bytes] | add // 0' <<<"$manifest")"
+    else warns+=("the newest snapshot has no manifest (not created by this engine?)"); fi
+    unc="$(grep -c '^UNCOVERED' <<<"$cov" || true)"; covd="$(grep -c '^COVERED' <<<"$cov" || true)"
+    unc_list="$(grep '^UNCOVERED' <<<"$cov" | head -5)"
+  fi
+  [ "$db_failed" -eq 0 ] || warns+=("$db_failed database/app dump(s) FAILED: $failed_list")
+  [ "$unc" -eq 0 ] || warns+=("$unc uncovered item(s): data with state that is NOT backed up (see: vpsbk coverage)")
+
+  local timer="n/a" next_txt="n/a"
+  if command -v systemctl >/dev/null 2>&1; then
+    timer="$(systemctl is-enabled vps-backup.timer 2>/dev/null || echo missing)"
+    if [ "$timer" = enabled ]; then
+      local nx; nx="$(systemctl show vps-backup.timer -p NextElapseUSecRealtime --value 2>/dev/null)"
+      [ -z "$nx" ] || [ "$nx" = n/a ] || next_txt="in $(fmt_age $(( $(date -d "$nx" +%s 2>/dev/null || echo "$now") - now )))"
+    else warns+=("the 6-hour timer is not enabled: sudo systemctl enable --now vps-backup.timer"); fi
+  fi
+  local hook=no hb=no; [ -z "${ALERT_WEBHOOK:-}" ] || hook=yes; [ -z "${HEARTBEAT_URL:-}" ] || hb=yes
+  [ "$hook" = yes ] || warns+=("no ALERT_WEBHOOK set: failures will only appear in the log")
+
+  local health=HEALTHY code=0
+  if [ "${#fails[@]}" -gt 0 ]; then health=FAIL; code=2; elif [ "${#warns[@]}" -gt 0 ]; then health=WARN; code=1; fi
+  local version="dev"; [ ! -f "$ENGINE_DIR/VERSION" ] || version="$(tr '\n' ' ' < "$ENGINE_DIR/VERSION" | sed -E 's/sha256=([0-9a-f]{8})[0-9a-f]*/sha256=\1/')"
+
+  if [ "$json" = 1 ]; then
+    jq -n --arg h "$health" --arg host "$HOST" --arg ver "$version" --argjson age "$age" --arg nt "$newest_t" \
+      --argjson cnt "$count" --arg nid "$newest_id" --argjson dok "$db_ok" --argjson dfail "$db_failed" --arg fl "$failed_list" \
+      --argjson unc "$unc" --argjson covd "$covd" --arg timer "$timer" --arg nxt "$next_txt" --argjson bytes "$bytes" \
+      --arg hook "$hook" --arg hb "$hb" --arg repo "${RESTIC_REPOSITORY:-}" \
+      --argjson f "$(printf '%s\n' "${fails[@]+"${fails[@]}"}" | jq -Rn '[inputs|select(length>0)]')" \
+      --argjson w "$(printf '%s\n' "${warns[@]+"${warns[@]}"}" | jq -Rn '[inputs|select(length>0)]')" \
+      '{health:$h,host:$host,engine:$ver,last_backup:{time:$nt,age_seconds:$age},timer:{state:$timer,next:$nxt},
+        snapshots:{count:$cnt,newest_id:$nid},protected_bytes:$bytes,databases:{ok:$dok,failed:$dfail,failed_list:$fl},
+        coverage:{covered:$covd,uncovered:$unc},alerts:{webhook:($hook=="yes"),heartbeat:($hb=="yes")},
+        repository:($repo|sub("//[^/@]*@";"//")),failures:$f,warnings:$w}'
+    exit "$code"
+  fi
+
+  local sym col line; line="────────────────────────────────────────────────────────"
+  case "$health" in HEALTHY) sym="●"; col=32 ;; WARN) sym="▲"; col=33 ;; *) sym="✖"; col=31 ;; esac
+  echo "$(_c '1' " VPS Backup") · $HOST · engine $version"
+  echo " $line"
+  echo " $(_c "$col" "$sym $health")"
+  if [ "$age" -ge 0 ]; then printf ' %-13s %s UTC · %s ago\n' "Last backup" "$(date -u -d "$newest_t" '+%Y-%m-%d %H:%M')" "$(fmt_age "$age")"
+  else printf ' %-13s %s\n' "Last backup" "no backup yet"; fi
+  printf ' %-13s %s (timer %s)\n' "Next backup" "$next_txt" "$timer"
+  printf ' %-13s %s (newest %s)\n' "Snapshots" "$count" "${newest_id:--}"
+  printf ' %-13s %s\n' "Protected" "$(human_bytes "$bytes")"
+  printf ' %-13s %s OK · %s FAILED\n' "Databases" "$db_ok" "$db_failed"
+  printf ' %-13s %s covered · %s uncovered\n' "Coverage" "$covd" "$unc"
+  printf ' %-13s %s\n' "Repository" "$(sed -E 's#//[^/@]*@#//#' <<<"${RESTIC_REPOSITORY:-}")"
+  printf ' %-13s webhook %s · heartbeat %s\n' "Alerts" "$hook" "$hb"
+  if [ "$unc" -gt 0 ]; then echo " $line"; echo "$unc_list" | sed 's/^/   /'; fi
+  if [ "${#fails[@]}" -gt 0 ] || [ "${#warns[@]}" -gt 0 ]; then
+    echo " $line"
+    local m; for m in "${fails[@]+"${fails[@]}"}"; do [ -z "$m" ] || echo " $(_c 31 "✖ $m")"; done
+    for m in "${warns[@]+"${warns[@]}"}"; do [ -z "$m" ] || echo " $(_c 33 "▲ $m")"; done
+  fi
+  exit "$code"
+}
+
+cmd_snapshots() {
+  need_config
+  local n="${1:-10}" now; now="$(date +%s)"
+  printf '%-9s %-20s %-9s %-14s %s\n' ID "TIME (UTC)" AGE HOST TAGS
+  timeout 90 restic snapshots --json 2>/dev/null \
+    | jq -r --argjson n "$n" 'sort_by(.time) | reverse | .[:$n][] | [.short_id, .time[0:19], .hostname, (.tags // [] | join(","))] | @tsv' \
+    | while IFS=$'\t' read -r id t host tags; do
+        printf '%-9s %-20s %-9s %-14s %s\n' "$id" "${t/T/ }" "$(fmt_age $(( now - $(date -d "${t}Z" +%s) )))" "$host" "$tags"
+      done
+}
+
+cmd_coverage() {
+  need_config
+  local cov
+  # an EMPTY report is good news (nothing stateful to cover); only a failed dump is an error
+  cov="$(snap_file coverage.txt)" || { echo "no coverage report in the newest snapshot (no snapshot, or not made by this engine)" >&2; exit 2; }
+  local unc; unc="$(grep -c '^UNCOVERED' <<<"$cov" || true)"
+  if [ "$unc" -eq 0 ]; then echo "$(_c 32 "all state is covered") ($(grep -c '^COVERED' <<<"$cov") items covered)"; return 0; fi
+  echo "$(_c 33 "$unc uncovered item(s):")"; grep '^UNCOVERED' <<<"$cov" | sed 's/^/  /'; exit 1
+}
+
+cmd_log() {
+  if command -v journalctl >/dev/null 2>&1; then journalctl -u vps-backup -n "${1:-40}" --no-pager
+  else echo "journalctl not available" >&2; exit 2; fi
+}
+
+cmd_run() {
+  if command -v systemctl >/dev/null 2>&1 && systemctl cat vps-backup.service >/dev/null 2>&1; then
+    echo "starting backup (follow with: vpsbk log 50)"; systemctl start --no-block vps-backup.service
+  else exec "$ENGINE_DIR/backup.sh"; fi
+}
+
+cmd_update() {
+  local dry=0 ref="${REF:-main}"
+  while [ $# -gt 0 ]; do case "$1" in --dry-run) dry=1; shift ;; --ref) ref="$2"; shift 2 ;; *) echo "unknown option $1" >&2; exit 2 ;; esac; done
+  local base="${REPO_URL:-https://git.awatrust.vn/awa/os-replica}"
+  local url="$base/-/raw/$ref/engine/bootstrap.sh"
+  if [ "$dry" = 1 ]; then
+    echo "would download: $url"
+    echo "would run:      REF=$ref bash bootstrap.sh   (fetches $base/-/archive/$ref/, re-installs the engine, runs one backup)"
+    echo "tip: set EXPECTED_SHA256=<tarball hash> and use a tag for ref to verify what you install"
+    return 0
+  fi
+  local tmp; tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
+  curl -fsSL -o "$tmp" "$url" || { echo "download failed: $url" >&2; exit 1; }
+  REF="$ref" bash "$tmp"
+}
+
+case "${1:-status}" in
+  status)    shift || true; cmd_status "$@" ;;
+  snapshots) shift; cmd_snapshots "$@" ;;
+  coverage)  cmd_coverage ;;
+  log)       shift; cmd_log "$@" ;;
+  run)       cmd_run ;;
+  update)    shift; cmd_update "$@" ;;
+  help|-h|--help) usage ;;
+  *) echo "usage: vpsbk [status|snapshots|coverage|log|run|update|help]" >&2; exit 2 ;;
+esac

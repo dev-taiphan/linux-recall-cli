@@ -1,0 +1,11 @@
+[Unit]
+Description=VPS backup (restic, off-provider)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vps-backup/backup.sh
+TimeoutStartSec=5h
+Nice=10
+IOSchedulingClass=idle

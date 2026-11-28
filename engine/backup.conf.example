@@ -1,0 +1,8 @@
+# Copy to /etc/vps-backup/backup.env (chmod 600). Never commit real values.
+RESTIC_REPOSITORY=s3:https://s3.us-west-004.backblazeb2.com/YOUR-BUCKET
+RESTIC_PASSWORD_FILE=/etc/vps-backup/restic.pass
+AWS_ACCESS_KEY_ID=APPEND_ONLY_KEY_ID
+AWS_SECRET_ACCESS_KEY=APPEND_ONLY_KEY
+ALERT_WEBHOOK=
+HEARTBEAT_URL=
+BACKUP_EXTRA_PATHS=

@@ -1,0 +1,8 @@
+.env
+.superpowers/
+*.log
+b2.env
+vps2.env
+restic.pass
+*.pass
+docs_dev

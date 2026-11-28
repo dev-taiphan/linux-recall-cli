@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly restore drill (run ONLY on a throwaway VPS: it restores onto this machine)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/vps-backup/drill.env
+ExecStart=/opt/vps-backup/drill.sh
+TimeoutStartSec=6h
